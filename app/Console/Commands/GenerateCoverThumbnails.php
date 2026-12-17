@@ -25,7 +25,7 @@ class GenerateCoverThumbnails extends Command
         $skipped = 0;
         $failed = 0;
 
-        $bar = $this->createProgressBar(count($books));
+        $bar = $this->output->createProgressBar(count($books));
         $bar->start();
 
         foreach ($books as $book) {
