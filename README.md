@@ -4,6 +4,8 @@
 
 Kutubio is a school-library catalog and circulation system. Staff manage book records and physical copies, borrower records, loans, intake, QR/barcode workflows, and print materials. Visitors can browse the public catalog without signing in.
 
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/yayasan-bina-insan-mustaqbal/kutubio?utm_source=readme&utm_medium=badge)
+
 ## Contents
 
 - [Features](#features)
