@@ -7,24 +7,36 @@ use App\Filament\Resources\Books\BookResource;
 use App\Models\Book;
 use App\Models\Category;
 use App\Services\BookCoverStorage;
+use App\Services\DdcClassifier;
+use BackedEnum;
 use Exception;
 use Filament\Notifications\Notification;
 use Filament\Pages\Page;
 use Filament\Support\Enums\Width;
 use Filament\Support\Icons\Heroicon;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\On;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 use Livewire\WithFileUploads;
 use UnitEnum;
-use BackedEnum;
 
 class CaptureBook extends Page
 {
     use WithFileUploads;
+
+    private const array OCR_TARGET_FIELDS = [
+        'bookTitle' => 'Judul',
+        'bookSubtitle' => 'Subtitle',
+        'bookAuthors' => 'Author',
+        'bookPublisher' => 'Penerbit',
+    ];
 
     protected string $view = 'filament.pages.capture-book';
 
@@ -56,6 +68,8 @@ class CaptureBook extends Page
 
     public ?string $categorySearch = null;
 
+    public ?string $categorySuggestionMessage = null;
+
     public ?string $bookPublisher = null;
 
     public ?int $bookPageCount = null;
@@ -72,6 +86,12 @@ class CaptureBook extends Page
 
     public ?string $coverDraftPreviewUrl = null;
 
+    public ?string $coverOcrText = null;
+
+    public string $ocrTargetField = 'bookTitle';
+
+    public array $ocrLineTargets = [];
+
     public ?string $matchedBookCoverUrl = null;
 
     public bool $coverPanelVisible = false;
@@ -86,15 +106,14 @@ class CaptureBook extends Page
 
     public string $purchaseYear = 'Old Collection';
 
-    public function mount(): void
-    {
-    }
+    public function mount(): void {}
 
     public function getCategoryOptionsProperty(): array
     {
         $search = trim((string) $this->categorySearch);
 
         return Category::query()
+            ->mainClasses()
             ->when($search !== '', function ($query) use ($search): void {
                 $query->where(function ($categoryQuery) use ($search): void {
                     $categoryQuery
@@ -116,8 +135,13 @@ class CaptureBook extends Page
 
     public function selectCategory(?int $categoryId): void
     {
+        if ($categoryId !== null && ! Category::query()->mainClasses()->whereKey($categoryId)->exists()) {
+            $categoryId = null;
+        }
+
         $this->categoryId = $categoryId;
         $this->categorySearch = null;
+        $this->categorySuggestionMessage = null;
     }
 
     public function updatedCategorySearch(): void
@@ -147,6 +171,10 @@ class CaptureBook extends Page
         $this->coverPanelVisible = false;
         $this->coverDraft = null;
         $this->coverDraftPreviewUrl = null;
+        $this->coverOcrText = null;
+        $this->ocrTargetField = 'bookTitle';
+        $this->ocrLineTargets = [];
+        $this->dispatch('cover-ocr-cleared');
         $this->bookTitle = null;
         $this->bookSubtitle = null;
         $this->bookSynopsis = null;
@@ -154,6 +182,7 @@ class CaptureBook extends Page
         $this->authorNameStyle = 'local';
         $this->categoryId = null;
         $this->categorySearch = null;
+        $this->categorySuggestionMessage = null;
         $this->bookPublisher = null;
         $this->bookPageCount = null;
         $this->metadataLookupMessage = '';
@@ -242,6 +271,8 @@ class CaptureBook extends Page
                         'authors_display' => implode(', ', $indonesianBook['authors'] ?? []),
                         'publisher' => $indonesianBook['publisher'] ?? null,
                         'page_count' => $indonesianBook['pages'] ?? null,
+                        'subjects' => $indonesianBook['subjects'] ?? $indonesianBook['categories'] ?? [],
+                        'ddc' => $indonesianBook['ddc'] ?? $indonesianBook['ddc_code'] ?? null,
                     ]);
                     $this->metadataLookupState = 'external_match';
                     $reviewNote = ($indonesianBook['reviewed'] ?? false) ? 'curated record' : 'unverified record';
@@ -266,7 +297,7 @@ class CaptureBook extends Page
                 ->withUserAgent('KutubioLibrary/1.0')
                 ->connectTimeout(3)
                 ->timeout((int) config('services.google_books.timeout', 5))
-                ->retry(1, 200, fn (Exception $exception): bool => $exception instanceof \Illuminate\Http\Client\ConnectionException, throw: false)
+                ->retry(1, 200, fn (Exception $exception): bool => $exception instanceof ConnectionException, throw: false)
                 ->get(config('services.google_books.url', 'https://www.googleapis.com/books/v1/volumes'), array_filter([
                     'q' => 'isbn:'.$isbn,
                     'key' => config('services.google_books.key'),
@@ -283,6 +314,7 @@ class CaptureBook extends Page
                     'authors_display' => implode(', ', $googleVolume['authors'] ?? []),
                     'publisher' => $googleVolume['publisher'] ?? null,
                     'page_count' => $googleVolume['pageCount'] ?? null,
+                    'subjects' => $googleVolume['categories'] ?? [],
                 ]);
                 $this->metadataLookupState = 'external_match';
                 $this->metadataLookupMessage = 'Metadata found in Google Books. Review or edit before saving.';
@@ -291,12 +323,12 @@ class CaptureBook extends Page
             }
         } catch (Exception $exception) {
             Log::warning('Google Books ISBN lookup failed during capture.', ['isbn' => $isbn, 'message' => $exception->getMessage()]);
-            $googleLookupNotice = $exception instanceof \Illuminate\Http\Client\ConnectionException
+            $googleLookupNotice = $exception instanceof ConnectionException
                 ? 'Google Books connection failed.'
                 : 'Google Books request failed.';
         }
 
-        if ($googleResponse instanceof \Illuminate\Http\Client\Response) {
+        if ($googleResponse instanceof Response) {
             $this->metadataLookupState = 'not_found';
             $googleLookupNotice = match (true) {
                 $googleResponse->status() === 401 || $googleResponse->status() === 403 => 'Google Books API key was rejected or lacks permission. Check GOOGLE_BOOKS_API_KEY and enable Books API in Google Cloud.',
@@ -317,7 +349,7 @@ class CaptureBook extends Page
                 ->retry(
                     config('services.open_library.retries', 2),
                     250,
-                    fn (Exception $exception): bool => $exception instanceof \Illuminate\Http\Client\ConnectionException,
+                    fn (Exception $exception): bool => $exception instanceof ConnectionException,
                     throw: false,
                 )
                 ->get(rtrim(config('services.open_library.base_url', 'https://openlibrary.org'), '/').'/api/books', [
@@ -327,13 +359,13 @@ class CaptureBook extends Page
                 ]);
 
             if ($response->status() === 401 || $response->status() === 403) {
-            $this->metadataLookupState = 'not_found';
-            $this->metadataLookupMessage = 'Open Library rejected the request (HTTP '.$response->status().'). Check server outbound access or provider availability; enter details manually.';
+                $this->metadataLookupState = 'not_found';
+                $this->metadataLookupMessage = 'Open Library rejected the request (HTTP '.$response->status().'). Check server outbound access or provider availability; enter details manually.';
 
-            return;
-        }
+                return;
+            }
 
-        $metadata = $response->json('ISBN:'.$isbn);
+            $metadata = $response->json('ISBN:'.$isbn);
 
             if ($response->successful() && is_array($metadata)) {
                 $this->fillBibliographicDraft([
@@ -344,6 +376,7 @@ class CaptureBook extends Page
                     'authors_display' => collect($metadata['authors'] ?? [])->pluck('name')->filter()->implode(', '),
                     'publisher' => collect($metadata['publishers'] ?? [])->pluck('name')->filter()->first(),
                     'page_count' => $metadata['number_of_pages'] ?? null,
+                    'subjects' => collect($metadata['subjects'] ?? [])->pluck('name')->filter()->values()->all(),
                 ]);
                 $this->metadataLookupState = 'external_match';
                 $this->metadataLookupMessage = 'Metadata found in Open Library after Google Books fallback. Review or edit before saving.';
@@ -503,7 +536,7 @@ class CaptureBook extends Page
             $this->validate([
                 'coverDraft' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:10240'],
             ]);
-        } catch (\Illuminate\Validation\ValidationException $exception) {
+        } catch (ValidationException $exception) {
             $this->coverDraft = null;
             $this->coverDraftPreviewUrl = null;
 
@@ -512,6 +545,238 @@ class CaptureBook extends Page
 
         $this->coverDraftPreviewUrl = $this->coverDraft instanceof TemporaryUploadedFile ? $this->coverDraft->temporaryUrl() : null;
         $this->dispatch('cover-draft-updated', url: $this->coverDraftPreviewUrl);
+    }
+
+    public function setCoverOcrText(?string $text): void
+    {
+        $text = trim((string) $text);
+
+        $this->coverOcrText = $text === '' ? null : mb_substr($text, 0, 20000);
+        $this->ocrLineTargets = [];
+    }
+
+    public function getCoverOcrLinesProperty(): array
+    {
+        $text = trim((string) $this->coverOcrText);
+
+        if ($text === '') {
+            return [];
+        }
+
+        $lines = [];
+
+        foreach (preg_split('/\R/', $text) ?: [] as $rawLine) {
+            $line = $this->cleanOcrLine($rawLine);
+
+            if ($line === '' || ! $this->isUsableOcrLine($line)) {
+                continue;
+            }
+
+            $lines[mb_strtolower($line)] = mb_substr($line, 0, 255);
+
+            if (count($lines) >= 60) {
+                break;
+            }
+        }
+
+        return array_values($lines);
+    }
+
+    private function cleanOcrLine(string $line): string
+    {
+        $line = preg_replace('/\s+/u', ' ', $line) ?? '';
+        $line = preg_replace('/^[^\pL\pN]+|[^\pL\pN]+$/u', '', $line) ?? '';
+
+        $tokens = [];
+
+        foreach (preg_split('/\s+/u', $line) ?: [] as $token) {
+            $alphanumeric = preg_replace('/[^\pL\pN]/u', '', $token) ?? '';
+
+            if ($alphanumeric === '') {
+                continue;
+            }
+
+            if (mb_strlen($token) > mb_strlen($alphanumeric) && mb_strlen($alphanumeric) <= 1) {
+                continue;
+            }
+
+            $tokens[] = $token;
+        }
+
+        if (count($tokens) >= 2) {
+            $first = preg_replace('/[^\pL\pN]/u', '', $tokens[0]) ?? '';
+            $second = preg_replace('/[^\pL\pN]/u', '', $tokens[1]) ?? '';
+
+            $firstIsShortLowercase = $first !== ''
+                && mb_strlen($first) <= 2
+                && $first === mb_strtolower($first)
+                && preg_match('/\pL/u', $first) === 1;
+
+            $secondIsUppercase = $second !== ''
+                && $second === mb_strtoupper($second)
+                && preg_match('/\pL/u', $second) === 1;
+
+            if ($firstIsShortLowercase && $secondIsUppercase) {
+                array_shift($tokens);
+            }
+        }
+
+        return trim(implode(' ', $tokens));
+    }
+
+    public function setOcrTargetField(string $field): void
+    {
+        if (array_key_exists($field, self::OCR_TARGET_FIELDS)) {
+            $this->ocrTargetField = $field;
+        }
+    }
+
+    public function appendOcrLine(int $index): void
+    {
+        $lines = $this->coverOcrLines;
+        $line = $lines[$index] ?? null;
+
+        if ($line === null) {
+            Notification::make()->title('Baris OCR tidak ditemukan. Ulangi OCR.')->warning()->send();
+
+            return;
+        }
+
+        $field = array_key_exists($this->ocrTargetField, self::OCR_TARGET_FIELDS)
+            ? $this->ocrTargetField
+            : 'bookTitle';
+
+        $existingField = $this->ocrLineTargets[$index] ?? null;
+
+        if ($existingField === $field) {
+            if ($this->removeOcrLineFromField($field, $line)) {
+                unset($this->ocrLineTargets[$index]);
+                Notification::make()->title('Dibatalkan dari '.self::OCR_TARGET_FIELDS[$field].'.')->success()->send();
+            } else {
+                unset($this->ocrLineTargets[$index]);
+                Notification::make()->title('Teks sudah diubah; hapus manual bila masih ada.')->warning()->send();
+            }
+
+            return;
+        }
+
+        if ($existingField !== null) {
+            $this->removeOcrLineFromField($existingField, $line);
+            unset($this->ocrLineTargets[$index]);
+        }
+
+        if (! $this->appendLineToField($field, $line)) {
+            return;
+        }
+
+        $this->ocrLineTargets[$index] = $field;
+
+        Notification::make()->title('Ditambahkan ke '.self::OCR_TARGET_FIELDS[$field].'.')->success()->send();
+    }
+
+    private function appendLineToField(string $field, string $line): bool
+    {
+        $separator = $field === 'bookAuthors' ? ', ' : ' ';
+        $maxLength = $field === 'bookAuthors' ? 1000 : 255;
+        $current = trim((string) $this->{$field});
+        $candidate = $current === '' ? $line : $current.$separator.$line;
+
+        if (mb_strlen($candidate) > $maxLength) {
+            Notification::make()->title('Field '.self::OCR_TARGET_FIELDS[$field].' sudah mencapai batas panjang.')->warning()->send();
+
+            return false;
+        }
+
+        $this->{$field} = $candidate;
+
+        return true;
+    }
+
+    private function removeOcrLineFromField(string $field, string $line): bool
+    {
+        $current = trim((string) $this->{$field});
+
+        if ($current === '') {
+            return false;
+        }
+
+        if ($field === 'bookAuthors') {
+            $authors = array_map('trim', explode(',', $current));
+            $remaining = array_values(array_filter(
+                $authors,
+                fn (string $author): bool => mb_strtolower($author) !== mb_strtolower($line),
+            ));
+
+            if (count($remaining) === count($authors)) {
+                return false;
+            }
+
+            $this->bookAuthors = $remaining === [] ? null : implode(', ', $remaining);
+
+            return true;
+        }
+
+        if (mb_strtolower($current) === mb_strtolower($line)) {
+            $this->{$field} = null;
+
+            return true;
+        }
+
+        $pattern = '/(?:^|\s)'.preg_quote($line, '/').'(?:\s|$)/iu';
+        $updated = preg_replace($pattern, ' ', $current, 1, $replaced);
+
+        if ($replaced === 0) {
+            return false;
+        }
+
+        $this->{$field} = trim(preg_replace('/\s+/u', ' ', $updated) ?? '');
+
+        return true;
+    }
+
+    private function isUsableOcrLine(string $line): bool
+    {
+        $visible = preg_replace('/\s+/u', '', $line) ?? '';
+
+        if ($visible === '' || preg_match_all('/\pL/u', $visible) < 3) {
+            return false;
+        }
+
+        $alphanumeric = preg_match_all('/[\pL\pN]/u', $visible);
+
+        if (($alphanumeric / max(1, mb_strlen($visible))) < 0.6) {
+            return false;
+        }
+
+        $lengths = [];
+
+        foreach (preg_split('/\s+/u', $line) ?: [] as $token) {
+            $clean = preg_replace('/[^\pL\pN]/u', '', $token) ?? '';
+
+            if ($clean !== '') {
+                $lengths[] = mb_strlen($clean);
+            }
+        }
+
+        if ($lengths === []) {
+            return false;
+        }
+
+        $maxLength = max($lengths);
+        $averageLength = array_sum($lengths) / count($lengths);
+
+        if ($maxLength < 3) {
+            return false;
+        }
+
+        return $maxLength >= 5 || $averageLength >= 2.8;
+    }
+
+    public function clearCoverOcr(): void
+    {
+        $this->coverOcrText = null;
+        $this->ocrLineTargets = [];
+        $this->dispatch('cover-ocr-cleared');
     }
 
     public function resetCapture(): void
@@ -524,6 +789,7 @@ class CaptureBook extends Page
         $this->authorNameStyle = 'local';
         $this->categoryId = null;
         $this->categorySearch = null;
+        $this->categorySuggestionMessage = null;
         $this->bookPublisher = null;
         $this->bookPageCount = null;
         $this->matchedBookId = null;
@@ -531,6 +797,9 @@ class CaptureBook extends Page
         $this->matchedBookCoverUrl = null;
         $this->coverDraft = null;
         $this->coverDraftPreviewUrl = null;
+        $this->coverOcrText = null;
+        $this->ocrTargetField = 'bookTitle';
+        $this->ocrLineTargets = [];
         $this->metadataLookupState = 'idle';
         $this->metadataLookupMessage = '';
         $this->metadataRefreshDraft = [];
@@ -561,7 +830,11 @@ class CaptureBook extends Page
             'bookSynopsis' => ['nullable', 'string', 'max:10000'],
             'bookAuthors' => ['required', 'string', 'max:1000'],
             'authorNameStyle' => ['required', 'string', 'in:local,foreign'],
-            'categoryId' => ['nullable', 'integer', 'exists:categories,id'],
+            'categoryId' => [
+                'nullable',
+                'integer',
+                Rule::exists('categories', 'id')->whereIn('code', Category::MAIN_CODES),
+            ],
             'bookPublisher' => ['nullable', 'string', 'max:255'],
             'bookPageCount' => ['nullable', 'integer', 'min:1'],
             'coverDraft' => ['nullable', 'image', 'mimes:jpg,jpeg,png,webp', 'max:10240'],
@@ -580,7 +853,7 @@ class CaptureBook extends Page
             : (string) Str::ulid();
 
         if ($coverDraft) {
-            $bookForCover = new Book();
+            $bookForCover = new Book;
             $bookForCover->public_id = $targetBookPublicId;
             if ($matchedBookId) {
                 $existingBook = Book::query()->findOrFail($matchedBookId);
@@ -597,18 +870,18 @@ class CaptureBook extends Page
                         ? Book::query()->where('isbn13', $validated['isbnBarcodeValue'])->lockForUpdate()->first()
                         : null);
 
-            $book ??= new Book();
-            if (! $book->exists) {
-                $book->public_id = $targetBookPublicId;
-            }
-            $book->isbn13 = $validated['isbnBarcodeValue'] ?? null;
-            $book->title = $validated['bookTitle'];
-            $book->subtitle = $validated['bookSubtitle'] ?? null;
-            $book->synopsis = $validated['bookSynopsis'] ?? null;
-            $book->authors_display = $validated['bookAuthors'];
-            $book->author_name_style = $validated['authorNameStyle'];
-            $book->category_id = $validated['categoryId'] ?? null;
-            $book->publisher = $validated['bookPublisher'] ?? null;
+                $book ??= new Book;
+                if (! $book->exists) {
+                    $book->public_id = $targetBookPublicId;
+                }
+                $book->isbn13 = $validated['isbnBarcodeValue'] ?? null;
+                $book->title = $validated['bookTitle'];
+                $book->subtitle = $validated['bookSubtitle'] ?? null;
+                $book->synopsis = $validated['bookSynopsis'] ?? null;
+                $book->authors_display = $validated['bookAuthors'];
+                $book->author_name_style = $validated['authorNameStyle'];
+                $book->category_id = $validated['categoryId'] ?? null;
+                $book->publisher = $validated['bookPublisher'] ?? null;
                 $book->page_count = $validated['bookPageCount'] ?? null;
                 if ($book->getConnection()->getSchemaBuilder()->hasColumn($book->getTable(), 'metadata_lookup_attempted_at')) {
                     $book->metadata_lookup_attempted_at = now();
@@ -713,7 +986,7 @@ class CaptureBook extends Page
         $authors = preg_split('/\s*[,;]\s*/u', $authorText, -1, PREG_SPLIT_NO_EMPTY) ?: [];
 
         return implode(', ', array_values(array_filter(array_map(
-            fn (string $author): string => trim($author, " \\t\\n\\r\\0\\x0B,;:."),
+            fn (string $author): string => trim($author, ' \\t\\n\\r\\0\\x0B,;:.'),
             $authors,
         ), fn (string $author): bool => $author !== '')));
     }
@@ -750,7 +1023,7 @@ class CaptureBook extends Page
             $words[$index] = $isAcronym
                 ? mb_strtoupper($word, 'UTF-8')
                 : ($capitalizeNext || ! $isConjunction
-                    ? mb_strtoupper(mb_substr($word, 0, 1, 'UTF-8'), 'UTF-8') . mb_substr($word, 1, null, 'UTF-8')
+                    ? mb_strtoupper(mb_substr($word, 0, 1, 'UTF-8'), 'UTF-8').mb_substr($word, 1, null, 'UTF-8')
                     : $word);
             $capitalizeNext = false;
         }
@@ -782,5 +1055,78 @@ class CaptureBook extends Page
         $this->categoryId = isset($metadata['category_id']) ? (int) $metadata['category_id'] : null;
         $this->bookPublisher = $metadata['publisher'] ?? null;
         $this->bookPageCount = isset($metadata['page_count']) ? (int) $metadata['page_count'] : null;
+
+        if (($metadata['metadata_source'] ?? null) !== 'local') {
+            $this->applyCategorySuggestion($metadata);
+        }
+    }
+
+    public function suggestCategory(): void
+    {
+        $suggestion = app(DdcClassifier::class)->suggest(
+            $this->bookTitle,
+            $this->bookAuthors,
+            $this->bookSynopsis,
+        );
+
+        if ($suggestion === null) {
+            Notification::make()->title('Belum ada saran kategori yang cukup yakin. Pilih manual.')->warning()->send();
+
+            return;
+        }
+
+        $categoryId = Category::query()->mainClasses()->where('code', $suggestion['code'])->value('id');
+
+        if ($categoryId === null) {
+            Notification::make()->title('Kategori utama untuk saran tidak ditemukan.')->warning()->send();
+
+            return;
+        }
+
+        $this->categoryId = $categoryId;
+        $this->categorySuggestionMessage = $this->formatCategorySuggestion($suggestion);
+
+        Notification::make()->title($this->categorySuggestionMessage)->success()->send();
+    }
+
+    private function applyCategorySuggestion(array $metadata): void
+    {
+        if ($this->categoryId !== null) {
+            return;
+        }
+
+        $authors = $metadata['authors_display'] ?? $this->bookAuthors;
+        $authors = is_array($authors) ? implode(', ', $authors) : (string) $authors;
+
+        $suggestion = app(DdcClassifier::class)->suggest(
+            (string) ($metadata['title'] ?? $this->bookTitle),
+            $authors,
+            (string) ($metadata['synopsis'] ?? $this->bookSynopsis),
+            array_values(array_filter((array) ($metadata['subjects'] ?? []))),
+            filled($metadata['ddc'] ?? null) ? (string) $metadata['ddc'] : null,
+        );
+
+        if ($suggestion === null) {
+            return;
+        }
+
+        $categoryId = Category::query()->mainClasses()->where('code', $suggestion['code'])->value('id');
+
+        if ($categoryId === null) {
+            return;
+        }
+
+        $this->categoryId = $categoryId;
+        $this->categorySuggestionMessage = $this->formatCategorySuggestion($suggestion);
+    }
+
+    private function formatCategorySuggestion(array $suggestion): string
+    {
+        return sprintf(
+            'Saran kategori: %s — %s (%d%%).',
+            $suggestion['code'],
+            $suggestion['label'],
+            (int) round($suggestion['confidence'] * 100),
+        );
     }
 }

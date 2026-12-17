@@ -7,6 +7,7 @@ Kutubio is a school-library catalog and circulation system. Staff manage book re
 ## Contents
 
 - [Features](#features)
+- [Project status](#project-status)
 - [Technology](#technology)
 - [Requirements](#requirements)
 - [Local development](#local-development)
@@ -42,6 +43,7 @@ Kutubio is a school-library catalog and circulation system. Staff manage book re
 - Scan an ISBN barcode or enter ISBN manually, then look up local and external bibliographic metadata.
 - Metadata providers include Perpusnas, an Indonesian catalog dataset, Google Books, and Open Library.
 - Capture a cover with the browser camera or choose an image file. A new image remains a draft until Save Book; saving replaces the active cover.
+- After a cover is captured or chosen, a local browser OCR pass (Tesseract.js) extracts cover text. Pick an active field (Judul, Subtitle, Author, Penerbit) and click OCR lines, shown as spaced buttons, to append them; a selected line is highlighted and clicking it again removes it. Every field stays editable and obvious noise lines are filtered out. OCR never blocks saving and uses no server AI or paid API; the first run downloads the Indonesian and English models (~8 MB) from a public CDN and the browser caches them.
 - A matching local ISBN updates its existing book. A new book can be saved with zero copies.
 - Author is required. Author Name Style defaults to Local; category is optional and searchable by name or DDC.
 
@@ -58,6 +60,10 @@ Kutubio is a school-library catalog and circulation system. Staff manage book re
 - Configure print profiles and generate QR/barcode sticker sheets, book cards, and loan reports.
 - Ollama can provide OCR and AI-assisted categorization.
 - PDF generation requires a reachable Gotenberg service.
+
+## Project status
+
+The core intake-to-shelf loop is implemented and in production use: public catalog and book detail, ISBN/QR/phone capture, async metadata extraction with review and approval, physical copies, circulation, borrower import, and printing. Metadata enrichment uses Perpusnas, Google Books, and Open Library; the planned Calibre integration was replaced by these providers. SurrealDB borrower sync is available through an isolated client service. Current work is hardening: cover caching and thumbnails, pagination reliability, and production container operations.
 
 ## Technology
 
@@ -116,17 +122,17 @@ Do not run `migrate:fresh` against a database containing data. Never run it in p
 - Select a card to open its public, read-only detail page.
 - Available counts include only copies with status Available. Borrowed, Draft, Lost, and other statuses do not count.
 - All non-soft-deleted books are currently listed. Public fields include title, ISBN, category, cover, and approved bibliographic details.
+- Live search, filtering, and pagination use `fetch` with `X-Requested-With: XMLHttpRequest`. Only those requests receive a JSON partial; direct navigation and hard refreshes always return full HTML.
 - Book covers are intentionally guest-accessible. Do not put confidential files in public cover storage paths.
 
-## Public catalog
+### Cover delivery and caching
 
-- Open `/` without signing in.
-- Search by title, author, ISBN, publisher, or category name/DDC. After a short pause while typing, matching recommendations and catalog cards update together.
-- Choose a category, availability-only filter, or sort order. Filters and current page are reflected in the URL.
-- Select a card to open its public, read-only detail page.
-- Available counts include only copies with status Available. Borrowed, Draft, Lost, and other statuses do not count.
-- All non-soft-deleted books are currently listed. Public fields include title, ISBN, category, cover, and approved bibliographic details.
-- Book covers are intentionally guest-accessible. Do not put confidential files in public cover storage paths.
+- The catalog grid requests a ~300 px thumbnail; the book detail page keeps the original image.
+- `GET /public-files/{path}` serves only paths under `book-covers/` and responds with `Cache-Control: public, max-age=31536000, immutable`.
+- Cover URLs include a `?v=<filemtime>` cache-buster, so replacing a cover changes the URL and defeats the immutable cache.
+- Generate or backfill thumbnails with `php artisan kutubio:generate-cover-thumbnails --width=300` (add `--force` to rebuild existing thumbnails).
+
+## Screenshots
 
 ![Public catalog grid](docs/images/public-catalog-grid.png)
 
@@ -134,7 +140,23 @@ Do not run `migrate:fresh` against a database containing data. Never run it in p
 
 ![Public book detail](docs/images/public-catalog-book-detail.png)
 
+Additional screenshots in `docs/images/`:
 
+| Page | File |
+|---|---|
+| Admin books list | `docs/images/books-list.png` |
+| Create book form | `docs/images/create-book.png` |
+| Add physical copy | `docs/images/new-copy.png` |
+| Book copy detail | `docs/images/book-copy.png` |
+| Book with no copies | `docs/images/book-copy-empty.png` |
+| Capture Book scanner | `docs/images/capture-book-scanner.png` |
+| Capture Book metadata form | `docs/images/capture-book-metadata-form.png` |
+| Loans list | `docs/images/loans-list.png` |
+| Dashboard loan recap | `docs/images/dashboard-loan-recap.png` |
+
+## Admin workflows
+
+### Add a book and copies manually
 
 1. Sign in and open **Library → Books**.
 2. Create the bibliographic record.
@@ -216,14 +238,47 @@ vendor/bin/sail artisan test --compact tests/Feature/CaptureBookCoverTest.php
 vendor/bin/sail artisan test --compact tests/Feature/BookCoverDisplayTest.php
 ```
 
-The project uses PHPUnit. A `.phpunit.result.cache` permission warning may appear in restricted containers; check the test result separately.
+The project uses PHPUnit. A `.phpunit.result.cache` permission warning may appear in restricted containers; check the test result separately. In constrained containers the full suite can exhaust memory when run in one process; `vendor/bin/sail artisan test --compact --process-isolation` runs reliably (129 tests, 491 assertions at the time of writing).
+
+### Continuous integration
+
+GitHub Actions runs on pushes and pull requests to `develop`, `main`, `master`, and `workos`:
+
+- `.github/workflows/lint.yml` — PHP 8.4, installs dependencies, runs `composer lint` (Pint).
+- `.github/workflows/tests.yml` — matrix PHP 8.4 and 8.5, Node 22, builds assets, then runs `./vendor/bin/phpunit`.
+
+Both workflows need the `FLUX_USERNAME` and `FLUX_LICENSE_KEY` secrets to install `livewire/flux`.
 
 ## Production notes
 
+Production runs from `docker-compose.prod.yml`, not Sail. Services are `app`, `web` (nginx), `horizon`, `scheduler`, `pgsql`, and `redis`; the application container is named `kutubio-app`. `docker compose restart` takes the **service** name, so use `app`, not `kutubio-app`.
+
+```bash
+git pull origin main
+
+docker exec kutubio-app php artisan config:clear
+docker exec kutubio-app php artisan view:clear
+docker exec kutubio-app php artisan route:clear
+docker exec kutubio-app php artisan config:cache
+
+docker exec kutubio-app php artisan migrate --force
+docker exec kutubio-app php artisan kutubio:generate-cover-thumbnails --width=300
+
+docker compose -f docker-compose.prod.yml restart app
+```
+
+- After pulling, rebuild frontend assets on the host so `public/build` includes the OCR entry: `npm install && npm run build` (or `docker run --rm -v "$PWD":/app -w /app node:22-alpine sh -c "npm install && npm run build"`). Cover OCR runs in the visitor's browser; only browsers need egress to the Tesseract CDN, not the server.
 - Deploy reviewed changes through the release process; local Sail settings are not production settings.
 - Back up the database before migrations. Run additive migrations with `php artisan migrate --force` inside the production application container.
 - Never run `migrate:fresh` in production.
 - Verify `APP_URL`, HTTPS, storage URL/route configuration, queues, and optional services.
 - Smoke-test public catalog/detail/cover delivery, admin sign-in, capture intake, copies, circulation, borrower import, and PDF output.
 - Public catalog covers are intentionally visible to guests; keep private uploads outside allowed cover paths.
+
+### Cover performance
+
+- PHP-FPM (`docker/sail/8.5/www.conf`) uses `pm = dynamic` with `pm.max_children = 5`. Serving 47 covers in parallel raised server-side pagination TTFB from 0.08 s to 0.65 s and browser load times to 9–20 s.
+- Cache headers plus catalog thumbnails remove most repeated cover requests. If concurrency still saturates workers, raise `pm.max_children` and/or serve covers without PHP.
+- Optional nginx patch (not applied): add `location /public-files/ { alias /var/www/html/storage/app/public/; ... }` to `docker/nginx/default.conf` to stream files directly from `kutubio-web`, bypassing PHP-FPM. Only do this if that directory is readable by the nginx container.
+- `.dockerignore` excludes `vendor`, `node_modules`, `tests`, `docs`, and `storage/app/public` from the build context; production relies on the `.:/var/www/html` bind mount for those paths.
 

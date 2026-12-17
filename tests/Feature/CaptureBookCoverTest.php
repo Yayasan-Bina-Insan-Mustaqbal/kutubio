@@ -66,7 +66,7 @@ class CaptureBookCoverTest extends TestCase
             ->set('bookTitle', 'New book with cover')
             ->set('bookAuthors', 'Ada Lovelace')
             ->set('authorNameStyle', 'foreign')
-            ->set('categoryId', Category::factory()->create()->id)
+            ->set('categoryId', Category::factory()->create(['code' => '600'])->id)
             ->set('coverDraft', $upload)
             ->set('quantity', 0)
             ->call('submit')
@@ -87,6 +87,7 @@ class CaptureBookCoverTest extends TestCase
         $book = Book::factory()->create([
             'isbn13' => '9781234567890',
             'cover_image_path' => $oldPath,
+            'category_id' => Category::factory()->create(['code' => '600'])->id,
         ]);
         Storage::disk('public')->put($oldPath, 'old cover');
         $upload = UploadedFile::fake()->createWithContent('replacement.jpg', 'replacement image bytes');

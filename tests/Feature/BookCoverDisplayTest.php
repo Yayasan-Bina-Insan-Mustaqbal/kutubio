@@ -6,6 +6,7 @@ use App\Filament\Resources\Books\Pages\EditBook;
 use App\Filament\Resources\Books\Pages\ViewBook;
 use App\Models\Book;
 use App\Models\CaptureSession;
+use App\Models\Category;
 use App\Models\MetadataRevision;
 use App\Models\User;
 use App\Services\BookCoverStorage;
@@ -22,7 +23,7 @@ class BookCoverDisplayTest extends TestCase
     public function test_view_page_renders_existing_capture_cover_image(): void
     {
         Storage::fake('public');
-        $book = Book::factory()->create(['title' => 'Cover test book']);
+        $book = Book::factory()->create(['title' => 'Cover test book', 'category_id' => Category::factory()->create(['code' => '600'])->id]);
         $path = 'capture-sessions/cover-test/front.jpg';
         Storage::disk('public')->put($path, 'image bytes');
         $captureSession = CaptureSession::factory()->create(['front_image_path' => $path]);
@@ -49,6 +50,7 @@ class BookCoverDisplayTest extends TestCase
         $book = Book::factory()->create([
             'title' => 'Book with replaceable cover',
             'cover_image_path' => $oldPath,
+            'category_id' => Category::factory()->create(['code' => '600'])->id,
         ]);
         $this->actingAs(User::factory()->create());
 
@@ -71,7 +73,7 @@ class BookCoverDisplayTest extends TestCase
     public function test_edit_page_renders_cover_and_placeholder_when_no_cover_exists(): void
         {
             Storage::fake('public');
-            $book = Book::factory()->create(['title' => 'Coverless book']);
+            $book = Book::factory()->create(['title' => 'Coverless book', 'category_id' => Category::factory()->create(['code' => '600'])->id]);
             $this->actingAs(User::factory()->create());
 
             Livewire::test(EditBook::class, ['record' => $book->getRouteKey()])
@@ -85,6 +87,7 @@ class BookCoverDisplayTest extends TestCase
         Storage::fake('public');
         $book = Book::factory()->create([
             'title' => 'Book with actual file upload',
+            'category_id' => Category::factory()->create(['code' => '600'])->id,
         ]);
         $this->actingAs(User::factory()->create());
 
