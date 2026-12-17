@@ -2,9 +2,7 @@
 
 namespace App\Services;
 
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\View;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -53,6 +51,7 @@ class BookCoverOcrService
     {
         return $this->previewFromDataUrl($dataUrl);
     }
+
     public function previewFromDataUrl(string $dataUrl): array
     {
         $startedAt = hrtime(true);
@@ -123,57 +122,7 @@ PROMPT;
      */
     public function metadataFromOcrText(string $ocrText): array
     {
-        $lines = collect(preg_split('/\R/', $ocrText) ?: [])
-            ->map(fn (string $line): string => trim($line))
-            ->filter()
-            ->values();
-
-        $titleStart = $lines->search(fn (string $line): bool => $this->isTitleLikeLine($line));
-        $titleLines = $titleStart === false
-            ? collect()
-            : $lines->slice($titleStart)->takeWhile(fn (string $line): bool => $this->isTitleLikeLine($line))->values();
-        $titleBlockCount = $titleLines->count();
-
-        $prefix = null;
-        $publisher = null;
-
-        while ($titleLines->count() >= 2 && mb_strlen($titleLines->first()) <= 4) {
-            $publisher = $titleLines->shift();
-        }
-
-        if ($titleLines->count() >= 3 && str($titleLines->first())->contains(' ') === false) {
-            $prefix = $titleLines->shift();
-        }
-
-        $authors = $titleStart === false
-            ? []
-            : $lines->slice(0, $titleStart)
-                ->flatMap(fn (string $line): array => preg_split('/\s*&\s*/', $line) ?: [])
-                ->map(fn (string $author): string => trim($author))
-                ->filter()
-                ->values()
-                ->all();
-
-        $subtitleLines = $titleStart === false
-            ? collect()
-            : $lines->slice($titleStart + $titleBlockCount)->values();
-
-        return [
-            'title' => $titleLines->map(fn (string $line): string => str($line)->title()->toString())->implode(' ') ?: null,
-            'subtitle' => collect([$prefix ? str($prefix)->title()->toString() : null])
-                ->merge($subtitleLines)
-                ->filter()
-                ->implode(' ') ?: null,
-            'authors' => $authors,
-            'publisher' => $publisher,
-            'confidence' => 0.95,
-            'ocr_text' => $ocrText,
-        ];
-    }
-
-    private function isTitleLikeLine(string $line): bool
-    {
-        return $line === mb_strtoupper($line) && preg_match('/\pL/u', $line) === 1;
+        return app(OcrTextParser::class)->parse($ocrText);
     }
 
     private function optimizedOcrImage(string $imageBytes): string

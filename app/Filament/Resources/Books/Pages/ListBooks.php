@@ -2,8 +2,9 @@
 
 namespace App\Filament\Resources\Books\Pages;
 
+use App\Filament\Pages\CaptureBook;
 use App\Filament\Resources\Books\BookResource;
-use Filament\Actions\CreateAction;
+use Filament\Actions\Action;
 use Filament\Resources\Pages\ListRecords;
 
 class ListBooks extends ListRecords
@@ -13,7 +14,10 @@ class ListBooks extends ListRecords
     protected function getHeaderActions(): array
     {
         return [
-            CreateAction::make(),
+            Action::make('captureBook')
+                ->label('Capture Book')
+                ->icon('heroicon-m-camera')
+                ->url(fn (): string => CaptureBook::getUrl()),
         ];
     }
 }

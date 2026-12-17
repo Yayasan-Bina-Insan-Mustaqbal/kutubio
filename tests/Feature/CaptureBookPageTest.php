@@ -4,8 +4,8 @@ namespace Tests\Feature;
 
 use App\Filament\Pages\CaptureBook;
 use App\Filament\Pages\ScanBook;
+use App\Filament\Resources\Books\BookResource;
 use App\Models\Book;
-use App\Models\BookCopy;
 use App\Models\Category;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
@@ -53,6 +53,13 @@ class CaptureBookPageTest extends TestCase
             ->assertSee('id="rescanBarcodeButton"', false)
             ->assertSee('wire:click="resetCapture"', false)
             ->assertSee('wire:click="resetCapture"', false)
+            ->assertSee('id="coverOcrStatus"', false)
+            ->assertSee('id="coverOcrLines"', false)
+            ->assertSee("setOcrTargetField('bookTitle')", false)
+            ->assertSee('Klik baris OCR untuk menambahkan ke')
+            ->assertSee('Hapus hasil OCR')
+            ->assertDontSee('id="coverOcrText"', false)
+            ->assertDontSee('Saran otomatis')
             ->assertDontSee('Book Title Extraction')
             ->assertDontSee('Author Name Extraction');
     }
@@ -81,6 +88,112 @@ class CaptureBookPageTest extends TestCase
         ]);
     }
 
+    public function test_ocr_lines_append_to_the_active_field_with_field_separators(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "Budi Santoso\nSiti Aminah\nTHE KIND LITTLE BIRD")
+            ->call('setOcrTargetField', 'bookAuthors')
+            ->call('appendOcrLine', 0)
+            ->call('appendOcrLine', 1)
+            ->assertSet('bookAuthors', 'Budi Santoso, Siti Aminah')
+            ->call('setOcrTargetField', 'bookTitle')
+            ->call('appendOcrLine', 2)
+            ->assertSet('bookTitle', 'THE KIND LITTLE BIRD');
+    }
+
+    public function test_ocr_lines_filter_symbol_noise_and_short_fragments(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $lines = Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "§§ @@ ##\nA\nRE\nRNS\n| AI AN ni\nTHE KIND LITTLE BIRD\nBudi Santoso")
+            ->instance()
+            ->getCoverOcrLinesProperty();
+
+        $this->assertSame(['RNS', 'THE KIND LITTLE BIRD', 'Budi Santoso'], $lines);
+    }
+
+    public function test_ocr_lines_clean_edge_punctuation_and_drop_short_noise(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $lines = Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "California |\n: Investigation |\n4 Bureau of |\nx Pos hg yen = =f")
+            ->instance()
+            ->getCoverOcrLinesProperty();
+
+        $this->assertSame(['California', 'Investigation', '4 Bureau of'], $lines);
+    }
+
+    public function test_ocr_lines_strip_leading_lowercase_noise_before_uppercase_words(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $lines = Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "pl PATRICK JANE\np CONSULTANT\nof Mice and Men")
+            ->instance()
+            ->getCoverOcrLinesProperty();
+
+        $this->assertSame(['PATRICK JANE', 'CONSULTANT', 'of Mice and Men'], $lines);
+    }
+
+    public function test_ocr_line_click_toggles_off_from_the_same_field(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "Budi Santoso\nSiti Aminah")
+            ->call('setOcrTargetField', 'bookAuthors')
+            ->call('appendOcrLine', 0)
+            ->assertSet('bookAuthors', 'Budi Santoso')
+            ->assertSet('ocrLineTargets', [0 => 'bookAuthors'])
+            ->call('appendOcrLine', 0)
+            ->assertSet('bookAuthors', null)
+            ->assertSet('ocrLineTargets', []);
+    }
+
+    public function test_ocr_line_click_moves_between_fields(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "Budi Santoso\nSiti Aminah")
+            ->call('setOcrTargetField', 'bookAuthors')
+            ->call('appendOcrLine', 0)
+            ->call('setOcrTargetField', 'bookTitle')
+            ->call('appendOcrLine', 0)
+            ->assertSet('bookAuthors', null)
+            ->assertSet('bookTitle', 'Budi Santoso')
+            ->assertSet('ocrLineTargets', [0 => 'bookTitle']);
+    }
+
+    public function test_ocr_line_toggle_removes_only_that_line_from_a_composed_title(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        Livewire::test(CaptureBook::class)
+            ->set('coverOcrText', "KIND\nLittle Bird")
+            ->call('appendOcrLine', 0)
+            ->call('appendOcrLine', 1)
+            ->assertSet('bookTitle', 'KIND Little Bird')
+            ->call('appendOcrLine', 0)
+            ->assertSet('bookTitle', 'Little Bird')
+            ->assertSet('ocrLineTargets', [1 => 'bookTitle']);
+    }
+
+    public function test_cover_ocr_text_is_stored_and_exposed_as_selectable_lines(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $component = Livewire::test(CaptureBook::class)
+            ->call('setCoverOcrText', "Budi Santoso\nTHE KIND LITTLE BIRD")
+            ->assertSet('coverOcrText', "Budi Santoso\nTHE KIND LITTLE BIRD");
+
+        $this->assertSame(['Budi Santoso', 'THE KIND LITTLE BIRD'], $component->instance()->getCoverOcrLinesProperty());
+    }
+
     public function test_submit_requires_book_title_author_and_validates_optional_category(): void
     {
         $this->actingAs(User::factory()->create());
@@ -106,22 +219,22 @@ class CaptureBookPageTest extends TestCase
     {
         $this->actingAs(User::factory()->create());
         $category = Category::factory()->create([
-            'code' => '641.5',
+            'code' => '600',
             'label' => 'Food and cooking',
             'short_label' => 'Cooking',
         ]);
         Category::factory()->create([
-            'code' => '005',
+            'code' => '000',
             'label' => 'Computer programming',
             'short_label' => 'Programming',
         ]);
 
         Livewire::test(CaptureBook::class)
-            ->set('categorySearch', '641.5')
-            ->assertSee('641.5 — Food and cooking')
+            ->set('categorySearch', '600')
+            ->assertSee('600 — Food and cooking')
             ->assertDontSee('Computer programming')
             ->set('categorySearch', 'Cooking')
-            ->assertSee('641.5 — Food and cooking')
+            ->assertSee('600 — Food and cooking')
             ->assertSet('categoryId', null)
             ->call('selectCategory', $category->id)
             ->assertSet('categoryId', $category->id)
@@ -135,6 +248,55 @@ class CaptureBookPageTest extends TestCase
             'title' => 'Searchable category book',
             'category_id' => $category->id,
         ]);
+    }
+
+    public function test_capture_category_options_are_limited_to_main_ddc_classes(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        Category::factory()->create(['code' => '600', 'label' => 'Technology']);
+        Category::factory()->create(['code' => '641', 'label' => 'Cooking subcategory']);
+
+        $options = Livewire::test(CaptureBook::class)->instance()->getCategoryOptionsProperty();
+
+        $this->assertCount(1, $options);
+        $this->assertStringContainsString('600', $options[0]['label']);
+    }
+
+    public function test_suggest_category_prefills_main_class_from_title(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $category = Category::factory()->create(['code' => '000', 'label' => 'Computer science']);
+
+        $component = Livewire::test(CaptureBook::class)
+            ->set('bookTitle', 'Belajar Pemrograman Python')
+            ->set('bookAuthors', 'Budi Santoso')
+            ->call('suggestCategory')
+            ->assertSet('categoryId', $category->id);
+
+        $this->assertStringContainsString('000', (string) $component->get('categorySuggestionMessage'));
+    }
+
+    public function test_submit_rejects_non_main_category(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $subcategory = Category::factory()->create(['code' => '641', 'label' => 'Cooking']);
+
+        Livewire::test(CaptureBook::class)
+            ->set('bookTitle', 'Book with subcategory')
+            ->set('bookAuthors', 'Author')
+            ->set('categoryId', $subcategory->id)
+            ->call('submit')
+            ->assertHasErrors(['categoryId']);
+    }
+
+    public function test_books_create_route_redirects_to_capture_book(): void
+    {
+        $this->actingAs(User::factory()->create());
+
+        $this->get(BookResource::getUrl('create'))->assertRedirect(CaptureBook::getUrl());
     }
 
     public function test_reset_capture_clears_all_form_state_before_scanning_another_isbn(): void
@@ -235,7 +397,7 @@ class CaptureBookPageTest extends TestCase
     public function test_isbn_lookup_fills_draft_from_local_book(): void
     {
         $this->actingAs(User::factory()->create());
-        $book = \App\Models\Book::factory()->create([
+        $book = Book::factory()->create([
             'isbn13' => '9781234567890',
             'title' => 'Local title',
             'authors_display' => 'Local author',
@@ -268,6 +430,7 @@ class CaptureBookPageTest extends TestCase
             'authors_display' => 'Saved author',
             'synopsis' => null,
             'publisher' => null,
+            'category_id' => Category::factory()->create(['code' => '600'])->id,
         ]);
 
         Livewire::test(CaptureBook::class)
@@ -452,6 +615,7 @@ class CaptureBookPageTest extends TestCase
             ->call('lookupIsbn', '9786020935539')
             ->assertSet('bookAuthors', 'Tim Erlangga');
     }
+
     public function test_perpusnas_miss_falls_through_to_existing_isbn_providers(): void
     {
         Http::fake([
@@ -577,11 +741,10 @@ class CaptureBookPageTest extends TestCase
             ->assertSet('metadataLookupState', 'external_match');
     }
 
-
     public function test_isbn_external_provider_failure_keeps_manual_entry_available_with_reason(): void
     {
-        \Illuminate\Support\Facades\Http::fake([
-            'openlibrary.org/api/books*' => \Illuminate\Support\Facades\Http::response([], 503),
+        Http::fake([
+            'openlibrary.org/api/books*' => Http::response([], 503),
         ]);
         $this->actingAs(User::factory()->create());
 
@@ -679,7 +842,7 @@ class CaptureBookPageTest extends TestCase
             ->call('submit')
             ->assertHasNoErrors();
 
-        $book = \App\Models\Book::query()->where('title', 'Manual ISBN book')->firstOrFail();
+        $book = Book::query()->where('title', 'Manual ISBN book')->firstOrFail();
 
         $this->assertSame(0, $book->copies()->count());
     }
@@ -698,12 +861,11 @@ class CaptureBookPageTest extends TestCase
             ->call('submit')
             ->assertHasNoErrors();
 
-        $book = \App\Models\Book::query()->where('title', 'Book with copies')->firstOrFail();
+        $book = Book::query()->where('title', 'Book with copies')->firstOrFail();
         $copies = $book->copies()->get();
 
         $this->assertCount(2, $copies);
         $this->assertSame(['BOSP (Gov-Fund)'], $copies->pluck('funding_source')->unique()->values()->all());
         $this->assertSame(['2026'], $copies->pluck('purchase_year')->unique()->values()->all());
     }
-
 }

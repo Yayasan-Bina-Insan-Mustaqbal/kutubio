@@ -7,6 +7,7 @@ Dokumentasi bahasa Indonesia utama Kutubio. Staf mengelola data bibliografi, eks
 ## Daftar isi
 
 - [Fitur](#fitur)
+- [Status proyek](#status-proyek)
 - [Teknologi](#teknologi)
 - [Persyaratan](#persyaratan)
 - [Pengembangan lokal](#pengembangan-lokal)
@@ -42,6 +43,7 @@ Dokumentasi bahasa Indonesia utama Kutubio. Staf mengelola data bibliografi, eks
 - Scan barcode ISBN atau masukkan ISBN secara manual, lalu cari metadata lokal dan eksternal.
 - Provider metadata mencakup Perpusnas, dataset katalog Indonesia, Google Books, dan Open Library.
 - Cover dapat diambil melalui kamera browser atau dipilih sebagai file. Cover baru menjadi draft hingga Save Book; saat disimpan, cover aktif diganti.
+- Setelah cover diambil atau dipilih, OCR lokal di browser (Tesseract.js) mengekstrak teks cover. Pilih field aktif (Judul, Subtitle, Author, Penerbit) lalu klik baris OCR yang tampil sebagai tombol berjarak untuk menambahkannya; baris yang dipilih akan ter-highlight dan klik lagi akan menghapusnya. Setiap field tetap bisa diedit dan baris noise yang jelas tersaring. OCR tidak memblokir penyimpanan dan tidak memakai AI server atau API berbayar; penggunaan pertama mengunduh model bahasa Indonesia dan Inggris (~8 MB) dari CDN publik lalu di-cache browser.
 - ISBN yang cocok dengan Book lokal memperbarui Book tersebut. Book baru dapat disimpan dengan quantity nol.
 - Author wajib diisi. Author Name Style default Local; kategori opsional dan dapat dicari dengan nama atau kode DDC.
 
@@ -51,13 +53,17 @@ Dokumentasi bahasa Indonesia utama Kutubio. Staf mengelola data bibliografi, eks
 - Impor roster dari Google Sheets melalui pengambilan CSV, preview, review, dan persetujuan eksplisit.
 - Format ID impor `student-YYZZAABB`. Contoh: tahun ajaran `26/27`, kelas `1A`, nomor absen `01` menghasilkan `student-26271101`.
 - Buat peminjaman untuk peminjam aktif dan eksemplar tersedia. Pengembalian memperbarui status loan dan copy.
-- Filter pinjaman, pantau sirkulasi aktif, dan cetak laporan terpilih.
+- Filter pinjaman, pantau sirkulasi aktif, dan cetak laporan terpilih. **Scan Book** adalah halaman pemindaian QR untuk sirkulasi.
 
 ### Cetak dan AI opsional
 
 - Atur print profile dan buat lembar stiker QR/barcode, kartu buku, serta laporan peminjaman.
 - Ollama dapat menyediakan OCR dan kategorisasi berbantuan AI.
 - Pembuatan PDF membutuhkan layanan Gotenberg yang dapat dijangkau.
+
+## Status proyek
+
+Alur inti dari intake hingga rak sudah terimplementasi dan dipakai di produksi: katalog publik dan detail buku, capture ISBN/QR/ponsel, ekstraksi metadata asinkron dengan review dan persetujuan, eksemplar fisik, sirkulasi, impor peminjam, dan cetak. Enrichment metadata memakai Perpusnas, Google Books, dan Open Library; integrasi Calibre yang direncanakan digantikan oleh provider tersebut. Sinkronisasi peminjam SurrealDB tersedia melalui service client terisolasi. Pekerjaan saat ini adalah hardening: caching dan thumbnail cover, keandalan pagination, serta operasional container produksi.
 
 ## Teknologi
 
@@ -116,7 +122,15 @@ Jangan jalankan `migrate:fresh` pada database berisi data. Jangan pernah menjala
 - Pilih kartu untuk membuka detail Book publik read-only.
 - Hitungan ketersediaan hanya mencakup copy berstatus Available. Borrowed, Draft, Lost, dan status lainnya tidak dihitung.
 - Semua Book yang tidak soft-deleted saat ini ditampilkan. Field publik mencakup judul, ISBN, kategori, cover, dan bibliografi yang disetujui.
+- Pencarian langsung, filter, dan pagination memakai `fetch` dengan header `X-Requested-With: XMLHttpRequest`. Hanya request tersebut yang menerima partial JSON; navigasi langsung dan refresh penuh selalu mengembalikan HTML utuh.
 - Cover memang dapat diakses guest. Jangan menyimpan file rahasia di path penyimpanan cover publik.
+
+### Pengiriman dan cache cover
+
+- Grid katalog meminta thumbnail ~300 px; halaman detail buku tetap memakai gambar asli.
+- `GET /public-files/{path}` hanya melayani path di bawah `book-covers/` dan merespons dengan `Cache-Control: public, max-age=31536000, immutable`.
+- URL cover menyertakan cache-buster `?v=<filemtime>`, sehingga penggantian cover mengubah URL dan menembus cache immutable.
+- Generate atau backfill thumbnail dengan `php artisan kutubio:generate-cover-thumbnails --width=300` (tambahkan `--force` untuk membangun ulang thumbnail yang sudah ada).
 
 ![Katalog publik — grid](docs/images/public-catalog-grid.png)
 
@@ -222,10 +236,36 @@ vendor/bin/sail artisan test --compact tests/Feature/CaptureBookCoverTest.php
 vendor/bin/sail artisan test --compact tests/Feature/BookCoverDisplayTest.php
 ```
 
-Project menggunakan PHPUnit. Warning permission `.phpunit.result.cache` dapat muncul pada container terbatas; periksa hasil test terpisah.
+Project menggunakan PHPUnit. Warning permission `.phpunit.result.cache` dapat muncul pada container terbatas; periksa hasil test terpisah. Pada container dengan memori terbatas, seluruh suite dapat kehabisan memori bila dijalankan dalam satu proses; `vendor/bin/sail artisan test --compact --process-isolation` berjalan andal (129 test, 491 assertion saat dokumen ini diperbarui).
+
+### Integrasi berkelanjutan
+
+GitHub Actions berjalan pada push dan pull request ke `develop`, `main`, `master`, dan `workos`:
+
+- `.github/workflows/lint.yml` — PHP 8.4, memasang dependency, menjalankan `composer lint` (Pint).
+- `.github/workflows/tests.yml` — matrix PHP 8.4 dan 8.5, Node 22, build asset, lalu menjalankan `./vendor/bin/phpunit`.
+
+Kedua workflow membutuhkan secret `FLUX_USERNAME` dan `FLUX_LICENSE_KEY` untuk memasang `livewire/flux`.
 
 ## Catatan produksi
 
+Produksi berjalan dari `docker-compose.prod.yml`, bukan Sail. Service-nya `app`, `web` (nginx), `horizon`, `scheduler`, `pgsql`, dan `redis`; container aplikasi bernama `kutubio-app`. Perintah `docker compose restart` memakai nama **service**, jadi gunakan `app`, bukan `kutubio-app`.
+
+```bash
+git pull origin main
+
+docker exec kutubio-app php artisan config:clear
+docker exec kutubio-app php artisan view:clear
+docker exec kutubio-app php artisan route:clear
+docker exec kutubio-app php artisan config:cache
+
+docker exec kutubio-app php artisan migrate --force
+docker exec kutubio-app php artisan kutubio:generate-cover-thumbnails --width=300
+
+docker compose -f docker-compose.prod.yml restart app
+```
+
+- Setelah pull, build ulang asset frontend di host agar `public/build` memuat entry OCR: `npm install && npm run build` (atau `docker run --rm -v "$PWD":/app -w /app node:22-alpine sh -c "npm install && npm run build"`). OCR cover berjalan di browser pengunjung; hanya browser yang butuh akses keluar ke CDN Tesseract, bukan server.
 - Deploy perubahan yang telah direview melalui prosedur rilis; konfigurasi Sail lokal bukan konfigurasi produksi.
 - Backup database sebelum migration. Jalankan migration additive dengan `php artisan migrate --force` di container aplikasi produksi.
 - Jangan jalankan `migrate:fresh` di produksi.
@@ -233,7 +273,14 @@ Project menggunakan PHPUnit. Warning permission `.phpunit.result.cache` dapat mu
 - Smoke test katalog/detail publik, pengiriman cover, login admin, capture intake, copies, sirkulasi, impor peminjam, dan output PDF.
 - Cover katalog memang dapat dilihat guest; file privat harus berada di luar path cover publik.
 
-## 4. Arahan screenshot dan lokasi dokumentasi
+### Performa cover
+
+- PHP-FPM (`docker/sail/8.5/www.conf`) memakai `pm = dynamic` dengan `pm.max_children = 5`. Mengambil 47 cover paralel menaikkan TTFB pagination sisi server dari 0,08 s ke 0,65 s dan waktu muat browser menjadi 9–20 s.
+- Header cache dan thumbnail katalog menghilangkan sebagian besar request cover berulang. Bila konkurensi masih memenuhi worker, naikkan `pm.max_children` dan/atau layani cover tanpa PHP.
+- Patch nginx opsional (belum diterapkan): tambahkan `location /public-files/ { alias /var/www/html/storage/app/public/; ... }` pada `docker/nginx/default.conf` agar file dialirkan langsung dari `kutubio-web`, melewati PHP-FPM. Terapkan hanya jika direktori tersebut dapat dibaca container nginx.
+- `.dockerignore` mengecualikan `vendor`, `node_modules`, `tests`, `docs`, dan `storage/app/public` dari build context; produksi mengandalkan bind mount `.:/var/www/html` untuk path tersebut.
+
+## Screenshot
 
 ### Screenshot yang sudah tersedia di `docs/images/`:
 
@@ -245,21 +292,21 @@ Project menggunakan PHPUnit. Warning permission `.phpunit.result.cache` dapat mu
 | Detail copy | `docs/images/book-copy.png` | Informasi QR/status sebuah copy |
 | Copy kosong | `docs/images/book-copy-empty.png` | Tampilan relasi Copies tanpa data |
 | Buat buku | `docs/images/create-book.png` | Form bibliografi buku |
+| Katalog publik — grid | `docs/images/public-catalog-grid.png` | Grid kartu katalog dengan cover, judul, ISBN, kategori, dan jumlah tersedia |
+| Katalog publik — filter | `docs/images/public-catalog-filters.png` | Dropdown kategori, sorting, dan toggle Available |
+| Detail buku publik | `docs/images/public-catalog-book-detail.png` | Metadata publik, jumlah tersedia, dan sinopsis tanpa aksi admin |
+| Capture Book — scanner | `docs/images/capture-book-scanner.png` | Scanner ISBN aktif dan field ISBN manual |
+| Capture Book — form metadata | `docs/images/capture-book-metadata-form.png` | Author wajib, Author Name Style, kategori, dan Copy Intake |
+| Loans admin | `docs/images/loans-list.png` | Tabel loans dengan filter/status |
 
-Screenshot yang direncanakan. Nama file dan tautan sudah disiapkan; simpan gambar dengan nama persis berikut agar otomatis tampil:
+Screenshot yang masih direncanakan. Nama file dan tautan sudah disiapkan; simpan gambar dengan nama persis berikut agar otomatis tampil:
 
 | Urutan | Halaman/state | File final | Arahan pengambilan |
 |---|---|---|---|
-| 1 | Katalog publik—landing/grid | `docs/images/public-catalog-grid.png` | Browser logout; tampilkan header gelap Kutubio, kartu cover, judul, ISBN, kategori, dan jumlah tersedia. Desktop 1440×900. Referensi di bagian **Katalog publik**. |
-| 2 | Katalog publik—live search | `docs/images/public-catalog-live-search.png` | Ketik query yang memberi beberapa hasil; rekomendasi dropdown dan grid kartu yang sudah terfilter terlihat bersama. Referensi di bagian **Katalog publik**. |
-| 3 | Katalog publik—filter | `docs/images/public-catalog-filters.png` | Tampilkan dropdown kategori terbuka dengan search, sorting, dan toggle Available now. Referensi di bagian **Katalog publik**. |
-| 4 | Detail buku publik | `docs/images/public-catalog-book-detail.png` | Browser logout; cover, judul, metadata, jumlah tersedia, dan label **Sinopsis** terlihat. Pastikan tidak ada aksi admin/copy internal. Referensi di bagian **Katalog publik**. |
-| 5 | Capture Book—scanner awal | `docs/images/capture-book-scanner.png` | Login admin dengan data tes; scanner ISBN aktif, tampilkan field ISBN manual. Jangan tampilkan wajah/latar kamera yang sensitif. Referensi di **Intake buku berdasarkan ISBN**. |
-| 6 | Capture Book—cover cocok | `docs/images/capture-book-cover-matched.png` | Setelah ISBN lokal ditemukan, tampilkan cover/placeholder dan aksi capture/choose file. Referensi di **Intake buku berdasarkan ISBN**. |
-| 7 | Capture Book—form metadata | `docs/images/capture-book-metadata-form.png` | Tampilkan Author Name Style, Author wajib, searchable category, dan Copy Intake. Gunakan data sintetis. Referensi di **Intake buku berdasarkan ISBN**. |
-| 8 | Capture Book—scan berikutnya | `docs/images/capture-book-scan-another.png` | Setelah **Scan Another ISBN**, form kosong dan scanner aktif kembali. Referensi di **Intake buku berdasarkan ISBN**. |
-| 9 | View/Edit cover admin | `docs/images/book-view-edit-cover.png` | Tampilkan cover dan bibliografi dalam layout desktop; gunakan Book uji tanpa data sensitif. Referensi di bagian **Buku dan eksemplar fisik**. |
-| 10 | Impor borrower | `docs/images/borrower-import-preview.png` | Preview/review dengan nama dan ID sintetis; jangan memotret data siswa nyata. Referensi di **Impor peminjam**. |
-| 11 | Loans admin | `docs/images/loans-list.png` | Tabel loans dengan filter/status menggunakan borrower uji sintetis. Referensi di **Sirkulasi**. |
-| 12 | Laporan PDF | `docs/images/loan-report.pdf-preview.png` | Preview PDF dari data borrower/copy sintetis. Referensi di **Sirkulasi**. |
+| 1 | Katalog publik—live search | `docs/images/public-catalog-live-search.png` | Ketik query yang memberi beberapa hasil; rekomendasi dropdown dan grid kartu yang sudah terfilter terlihat bersama. Referensi di bagian **Katalog publik**. |
+| 2 | Capture Book—cover cocok | `docs/images/capture-book-cover-matched.png` | Setelah ISBN lokal ditemukan, tampilkan cover/placeholder dan aksi capture/choose file. Referensi di **Intake buku berdasarkan ISBN**. |
+| 3 | Capture Book—scan berikutnya | `docs/images/capture-book-scan-another.png` | Setelah **Scan Another ISBN**, form kosong dan scanner aktif kembali. Referensi di **Intake buku berdasarkan ISBN**. |
+| 4 | View/Edit cover admin | `docs/images/book-view-edit-cover.png` | Tampilkan cover dan bibliografi dalam layout desktop; gunakan Book uji tanpa data sensitif. Referensi di bagian **Buku dan eksemplar fisik**. |
+| 5 | Impor borrower | `docs/images/borrower-import-preview.png` | Preview/review dengan nama dan ID sintetis; jangan memotret data siswa nyata. Referensi di **Impor peminjam**. |
+| 6 | Laporan PDF | `docs/images/loan-report.pdf-preview.png` | Preview PDF dari data borrower/copy sintetis. Referensi di **Sirkulasi**. |
 
